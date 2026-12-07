@@ -73,15 +73,15 @@ Registers are assumed exclusively owned, accessible without sleeping, and
 verify this ordering against the actual hardware. Raw spinlock serializes this
 driver's RMW and direction changes only. It does not synchronize firmware or
 other drivers. W1C, write-only and mixed side-effect registers cannot safely
-use this RMW pattern. Pinmux, IRQ, debounce, pull/open-drain configuration,
-clocks, resets and power management are **not** implemented.
+use this RMW pattern. Pinmux, debounce, pull/open-drain configuration, clocks,
+resets and power management are outside the example. The optional IRQ variant
+is described below.
 
 Replace the fictional compatible with a real SoC-specific compatible and document
 the real binding, pinmux and address-cell layout. `gpio-example.dtsi` is a
 fragment to be placed under the correct bus; do not include it unmodified. `gpio-line-names`
 is for discovery, while offset `0` is local to this gpiochip, not a global GPIO
-number. An IRQ-capable pin also needs correct irqchip/domain implementation;
-GPIO input alone does not provide interrupt events.
+number.
 
 ## Kernel configuration
 
@@ -144,6 +144,103 @@ Run `gpioset --help` on the target to confirm syntax and holding behavior.
 For kernel consumers, active-low translation is managed by the GPIO descriptor
 API; the driver callbacks here read/write physical values.
 
+## Use a GPIO pin as an interrupt
+
+Check the interrupt route in the SoC manual. The example covers two cases.
+
+| Hardware route | Consumer's interrupt parent | Driver changes |
+| --- | --- | --- |
+| GIC sees the signal directly, after any SoC routing or polarity conversion | GIC | Configure the pinmux and describe the GIC IRQ in the consumer's Device Tree node |
+| GPIO hardware detects the trigger and sends its own IRQ to the GIC | GPIO block | Register a GPIO irqchip and describe both the parent and child IRQs |
+
+### Direct GIC route
+
+If the GIC sees an active-high level and the SoC routes it to GIC SPI 42, put
+these properties inside the peripheral's existing Device Tree node. Replace
+42 with the SoC's GIC SPI number from its binding.
+
+```dts
+interrupt-parent = <&gic>;
+interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>;
+```
+
+A standard ARM GIC SPI (Shared Peripheral Interrupt) supports high level or
+rising edge. If the peripheral asserts low, the direct route needs supported
+hardware polarity conversion, or a GPIO controller that can detect low level.
+Setting the pin's GPIO polarity flag does not configure the interrupt
+controller. A direct consumer-to-GIC mapping also does not add a GPIO line
+event mapping for `gpiomon`.
+
+### GPIO controller route
+
+The IRQ-capable variant adds three illustrative 32-bit little-endian
+registers to the base GPIO block. It assumes a dedicated, active-high
+level parent IRQ and one child IRQ at GPIO offset 0.
+
+| Offset | Register | Semantics |
+| --- | --- | --- |
+| 0x0c | IRQ_ENABLE | Write 1 to enable, or 0 to mask |
+| 0x10 | IRQ_MODE | 0 disabled, 1 falling edge, 2 low level |
+| 0x14 | IRQ_STATUS | Bit 0 reads enabled-and-pending. Writing 1 clears the edge latch even while masked. Level pending follows the input. |
+
+`probe()` masks the hardware and configures `gpio_chip.irq` before registering
+the chip. The child irqchip masks, unmasks, acknowledges and configures the
+trigger. The chained parent handler checks pending status and dispatches
+offset 0 through the GPIO IRQ domain. The target kernel needs
+`CONFIG_GPIOLIB_IRQCHIP=y` for this variant. This internal option is selected by
+supporting GPIO drivers. Select it from the driver's Kconfig entry if
+integrating the variant in-tree.
+
+For example, append this fragment at the DTS top level after including the
+base `gpio-example.dtsi`. The GIC handle and SPI 42 are illustrative. Use the
+GPIO block's actual parent IRQ.
+
+```dts
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&scapio_gpio {
+	compatible = "example,fictional-mmio-gpio-irq";
+	reg = <0x06110000 0x18>;
+	interrupt-parent = <&gic>;
+	interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>;
+
+	interrupt-controller;
+	#address-cells = <0>;
+	#interrupt-cells = <2>;
+};
+```
+
+Put these properties inside the SPI peripheral's existing node if its IRQ is
+wired to SCAPIO and stays low until the device is serviced.
+
+```dts
+interrupt-parent = <&scapio_gpio>;
+interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+```
+
+The SPI core makes the IRQ available as `spi->irq` from the peripheral's
+`interrupts` property. If handling the interrupt needs an SPI transaction, use
+`devm_request_threaded_irq()` with a threaded handler and `IRQF_ONESHOT`.
+For example, in the peripheral driver's probe after checking `spi->irq`:
+
+```c
+ret = devm_request_threaded_irq(&spi->dev, spi->irq, NULL,
+			       peripheral_irq_thread, IRQF_ONESHOT,
+			       dev_name(&spi->dev), state);
+if (ret)
+	return ret;
+```
+
+The handler must service the peripheral and clear its interrupt cause so the
+line returns high. A low level that persists after unmasking can repeatedly
+trigger the interrupt. The GIC parent type describes the GPIO controller's
+output, while the child type describes the peripheral's signal at SCAPIO.
+
+For a falling-edge test with libgpiod 2.x, leave the line free of kernel IRQ
+consumers, identify its chip with `gpioinfo` and run
+`gpiomon --edges=falling -c gpiochipX 0`. Monitor the real kernel consumer for
+level-triggered operation, for example by checking `/proc/interrupts`.
+
 ## What to supply for a board-specific implementation
 
 - SoC and board model, kernel 6.6 source/config, and an existing pinctrl/GPIO
@@ -151,7 +248,8 @@ API; the driver callbacks here read/write physical values.
 - Pin name, required mux mode, register base/offset, bit positions, register
   read/write semantics and access method; whether registers are shared.
 - Direction/input/output behavior, voltage, pull/drive requirements, and
-  whether an interrupt, suspend/resume or wakeup is required.
+  whether an interrupt, suspend/resume or wakeup is required. For an IRQ, include
+  the routing, parent IRQ number and how the peripheral deasserts the line.
 
 ## Verification and limitations
 
@@ -162,4 +260,4 @@ using a scope or logic analyzer, including safe output transitions and reboot.
 
 References: [Linux 6.6 GPIO driver interface](https://www.kernel.org/doc/html/v6.6/driver-api/gpio/driver.html),
 [GPIO consumer interface](https://www.kernel.org/doc/html/v6.6/driver-api/gpio/consumer.html),
-[GPIO character device ABI](https://www.kernel.org/doc/html/v6.6/userspace-api/gpio/chardev.html).
+[GPIO character device ABI](https://docs.kernel.org/userspace-api/gpio/chardev.html).
