@@ -1,9 +1,38 @@
 # Custom GPIO example for Linux 6.6
 
-A teaching example of exposing one fictional MMIO `SYSPIO` pin as a GPIO
-controller through gpiolib. **The base address `0x05120000` is provided for this example; the register
-layout, compatible string and pin behavior are fictional. Do not load this unchanged on real hardware.** This is a
-template, not a tested driver for a particular SoC or board.
+A teaching example of exposing multiple fictional single-line MMIO GPIO
+controllers through gpiolib with one reusable platform driver. The example
+assigns `SYSPIO` to `0x05120000` and `SCAPIO` to `0x06110000`. **These are
+example addresses and the shared register layout, compatible strings and pin
+behavior are fictional. Do not load this unchanged on real hardware.** This is
+a template, not a tested driver for a particular SoC or board.
+
+## One driver, multiple instances
+
+`gpio-example-mmio.c` contains one platform driver. Each Device Tree node with
+compatible `example,fictional-mmio-gpio` creates a separate platform device;
+probe allocates an independent `struct example_gpio`, lock, MMIO mapping and
+one-line `gpio_chip` for each instance. The two sample nodes in
+`gpio-example.dtsi` are:
+
+| Node | Base | GPIO line name | Chip-relative offset |
+| --- | --- | --- | --- |
+| `syspio_gpio` | `0x05120000` | `syspio` | 0 |
+| `scapio_gpio` | `0x06110000` | `scapio` | 0 |
+
+Each instance appears as a separate `/dev/gpiochipN` when GPIO cdev is enabled;
+the `N` values can change and are not assumed to match the table's order.
+`gpioinfo` reveals each line name; `gpio-line-names` is a name, not a way to
+change a controller's register layout. The platform driver's matching uses the
+compatible string, and its MMIO base comes from the individual DT `reg`.
+
+The example **assumes both controllers use the same bit and register layout**.
+If the real controllers differ, implement variant-specific register operations
+and select them through SoC-specific compatible strings and OF match data;
+if they share one register block, model it as one controller (potentially with
+multiple lines) or integrate with its actual owner, as appropriate. The old
+`example,fictional-syspio-gpio` compatible remains supported for the previous
+example; adapt actual hardware with its real compatible and binding.
 
 ## First determine the correct integration
 
@@ -47,10 +76,9 @@ other drivers. W1C, write-only and mixed side-effect registers cannot safely
 use this RMW pattern. Pinmux, IRQ, debounce, pull/open-drain configuration,
 clocks, resets and power management are **not** implemented.
 
-Only the fictional DT compatible `example,fictional-syspio-gpio` binds this
-example. Replace it with a real SoC-specific compatible and document the real
-binding, pinmux and address-cell layout. `syspio-example.dtsi` is a fragment to
-be placed under the correct bus; do not include it unmodified. `gpio-line-names`
+Replace the fictional compatible with a real SoC-specific compatible and document
+the real binding, pinmux and address-cell layout. `gpio-example.dtsi` is a
+fragment to be placed under the correct bus; do not include it unmodified. `gpio-line-names`
 is for discovery, while offset `0` is local to this gpiochip, not a global GPIO
 number. An IRQ-capable pin also needs correct irqchip/domain implementation;
 GPIO input alone does not provide interrupt events.
@@ -80,7 +108,7 @@ make KDIR=/path/to/linux-6.6-build
 # For cross-compilation, use the target kernel's prepared build output:
 make KDIR=/path/to/linux-6.6-build ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
 # After replacing the fictional hardware details and installing the target DT:
-sudo insmod gpio-syspio-example.ko
+sudo insmod gpio-example-mmio.ko
 dmesg | tail -n 30
 gpiodetect
 gpioinfo
@@ -96,7 +124,9 @@ entry under `drivers/gpio/`, and add the DT binding under
 
 Find the actual chip and line with `gpiodetect` and `gpioinfo`; numbering can
 change between boots. Commands vary by **libgpiod version**, not kernel version.
-The following assume chip `gpiochipX`, offset 0 and line is free:
+The following assume the desired line is on chip `gpiochipX`, offset 0 and the
+line is free. First use `gpioinfo` to identify which chip owns `syspio` or
+`scapio`.
 
 ```sh
 # libgpiod 2.x

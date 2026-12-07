@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Two illustrative controllers with the SAME fictional register layout.
+ * Place these nodes under a bus using one address cell and one size cell,
+ * with an appropriate ranges translation. Adapt to your real SoC.
+ */
+#include <dt-bindings/gpio/gpio.h>
+
+syspio_gpio: gpio@5120000 {
+	compatible = "example,fictional-mmio-gpio";
+	reg = <0x05120000 0x0c>;
+	gpio-controller;
+	#gpio-cells = <2>;
+	gpio-line-names = "syspio";
+	/* pinctrl-names = "default"; */
+	/* pinctrl-0 = <&your_syspio_gpio_pins>; */
+};
+
+scapio_gpio: gpio@6110000 {
+	compatible = "example,fictional-mmio-gpio";
+	reg = <0x06110000 0x0c>;
+	gpio-controller;
+	#gpio-cells = <2>;
+	gpio-line-names = "scapio";
+	/* pinctrl-names = "default"; */
+	/* pinctrl-0 = <&your_scapio_gpio_pins>; */
+};
+
+/* Example consumer properties belonging inside actual consumer nodes:
+ * reset-gpios = <&syspio_gpio 0 GPIO_ACTIVE_LOW>;
+ * enable-gpios = <&scapio_gpio 0 GPIO_ACTIVE_HIGH>;
+ */
