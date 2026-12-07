@@ -1,2 +1,135 @@
-# custom-gpio-example
-Linux 6.6 SYSPIO GPIO driver example
+# Custom GPIO example for Linux 6.6
+
+A teaching example of exposing one fictional MMIO `SYSPIO` pin as a GPIO
+controller through gpiolib. **The base address `0x05120000` is provided for this example; the register
+layout, compatible string and pin behavior are fictional. Do not load this unchanged on real hardware.** This is a
+template, not a tested driver for a particular SoC or board.
+
+## First determine the correct integration
+
+1. Identify the SoC, pin/pad, pinmux function, register owner and access method
+   (MMIO, regmap, firmware, etc.). Check the SoC manual and the existing pinctrl
+   and GPIO drivers. If the pad is already represented by an existing GPIO
+   controller, use that driver and configure pinmux/DT: another gpiochip is
+   unnecessary. If a controller driver is missing this line, extending that
+   driver may be the correct solution.
+2. If the registers are shared with a syscon, pinctrl, or another driver, do
+   **not** map the same resource twice or use this private lock to protect shared
+   read-modify-write operations. Integrate with the owner, use a shared regmap
+   with appropriate locking or hardware atomic set/clear registers. Firmware
+   and other bus masters may need additional coordination.
+3. Implement `struct gpio_chip`: register dynamically via
+   `devm_gpiochip_add_data()`, implement direction/get/set and optional
+   get_direction, and set `can_sleep` according to the actual bus. If access
+   can sleep (e.g. I2C, SPI, some regmaps), use sleepable primitives and set it
+   to true; do not use this raw spinlock/MMIO implementation.
+4. Configure mux, input-enable, bias and drive strength via the existing
+   pinctrl driver and DT where supported; enable any required clocks, resets,
+   regulators and power domains and handle suspend/resume as needed.
+5. Describe the controller in DT, enable kernel options and test via GPIO
+   character device. For a Linux consumer driver use descriptor APIs such as
+   `devm_gpiod_get()`. A GPIO line already requested by a kernel consumer
+   cannot simultaneously be requested by userspace.
+
+## Fictional register model used by the code
+
+| Offset | Name | Assumed semantics |
+| --- | --- | --- |
+| 0x00 | DIR | bit 0: 1 output, 0 input; ordinary 32-bit R/W |
+| 0x04 | OUT | bit 0: output latch; ordinary 32-bit R/W |
+| 0x08 | IN | bit 0: physical pad level, including in output mode |
+
+Registers are assumed exclusively owned, accessible without sleeping, and
+32-bit little-endian. The output latch is written before output is enabled;
+verify this ordering against the actual hardware. Raw spinlock serializes this
+driver's RMW and direction changes only. It does not synchronize firmware or
+other drivers. W1C, write-only and mixed side-effect registers cannot safely
+use this RMW pattern. Pinmux, IRQ, debounce, pull/open-drain configuration,
+clocks, resets and power management are **not** implemented.
+
+Only the fictional DT compatible `example,fictional-syspio-gpio` binds this
+example. Replace it with a real SoC-specific compatible and document the real
+binding, pinmux and address-cell layout. `syspio-example.dtsi` is a fragment to
+be placed under the correct bus; do not include it unmodified. `gpio-line-names`
+is for discovery, while offset `0` is local to this gpiochip, not a global GPIO
+number. An IRQ-capable pin also needs correct irqchip/domain implementation;
+GPIO input alone does not provide interrupt events.
+
+## Kernel configuration
+
+Build with the exact target Linux 6.6 kernel source/build output, matching
+architecture, `.config`, compiler and module versioning. Typical options:
+
+```text
+CONFIG_GPIOLIB=y
+CONFIG_GPIO_CDEV=y
+CONFIG_OF=y
+CONFIG_MODULES=y                 # for this out-of-tree module build
+CONFIG_DEBUG_FS=y                # optional, for gpio debug information
+```
+
+GPIO cdev v2 is the recommended userspace interface. The old GPIO sysfs
+interface is obsolete; do not rely on `/sys/class/gpio` for new development.
+Other options and support depend on the target platform.
+
+## Build and load
+
+```sh
+# On the target, if its matching prepared kernel build tree is installed:
+make KDIR=/path/to/linux-6.6-build
+# For cross-compilation, use the target kernel's prepared build output:
+make KDIR=/path/to/linux-6.6-build ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+# After replacing the fictional hardware details and installing the target DT:
+sudo insmod gpio-syspio-example.ko
+dmesg | tail -n 30
+gpiodetect
+gpioinfo
+```
+
+`modules_prepare` may be sufficient for some builds. With
+`CONFIG_MODVERSIONS=y`, use a fully built matching kernel with its
+`Module.symvers`. For in-tree integration, add a Kconfig option and Makefile
+entry under `drivers/gpio/`, and add the DT binding under
+`Documentation/devicetree/bindings/gpio/`.
+
+## Example userspace access
+
+Find the actual chip and line with `gpiodetect` and `gpioinfo`; numbering can
+change between boots. Commands vary by **libgpiod version**, not kernel version.
+The following assume chip `gpiochipX`, offset 0 and line is free:
+
+```sh
+# libgpiod 2.x
+sudo gpioget -c gpiochipX 0
+sudo gpioset -c gpiochipX 0=1
+# libgpiod 1.x alternatives:
+sudo gpioget gpiochipX 0
+sudo gpioset --mode=wait gpiochipX 0=1
+```
+
+`gpioset` holds the requested line while it runs; stop it with Ctrl-C. Once the
+request is released, its value/direction are not guaranteed to remain stable.
+Drive an output only after checking board wiring, voltage and electrical limits.
+Run `gpioset --help` on the target to confirm syntax and holding behavior.
+For kernel consumers, active-low translation is managed by the GPIO descriptor
+API; the driver callbacks here read/write physical values.
+
+## What to supply for a board-specific implementation
+
+- SoC and board model, kernel 6.6 source/config, and an existing pinctrl/GPIO
+  driver or Device Tree.
+- Pin name, required mux mode, register base/offset, bit positions, register
+  read/write semantics and access method; whether registers are shared.
+- Direction/input/output behavior, voltage, pull/drive requirements, and
+  whether an interrupt, suspend/resume or wakeup is required.
+
+## Verification and limitations
+
+Build check targets Linux 6.6 headers/build tree. There is no hardware test in
+this repository, and successful compilation does not validate register
+semantics or electrical behavior. Test input/output and mux on the actual board
+using a scope or logic analyzer, including safe output transitions and reboot.
+
+References: [Linux 6.6 GPIO driver interface](https://www.kernel.org/doc/html/v6.6/driver-api/gpio/driver.html),
+[GPIO consumer interface](https://www.kernel.org/doc/html/v6.6/driver-api/gpio/consumer.html),
+[GPIO character device ABI](https://www.kernel.org/doc/html/v6.6/userspace-api/gpio/chardev.html).
